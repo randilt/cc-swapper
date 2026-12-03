@@ -88,6 +88,9 @@ func refreshStored(k, stale string) (string, error) {
 		}
 		st[k] = e
 		access = tr.AccessToken
+		if d := tr.refreshLifetime(); d > 0 {
+			log.Printf("%s: renewed; server gives the new refresh token %s", k, humanDur(d))
+		}
 		return saveStore(st)
 	})
 	return access, err
@@ -127,22 +130,32 @@ func (u *usage) resetsAt() (t time.Time) {
 	return t
 }
 
-func pct(w *window) string {
+// win renders one window as "5h 44% (18:10)": usage and when it resets.
+func win(label string, w *window, now time.Time) string {
 	if w == nil || w.Utilization == nil {
-		return "-"
+		return label + " -"
 	}
-	return fmt.Sprintf("%.0f%%", *w.Utilization)
-}
-
-func describe(u *usage) string {
-	if u == nil {
-		return "usage unknown"
-	}
-	s := fmt.Sprintf("5h %-4s 7d %-4s", pct(u.FiveHour), pct(u.SevenDay))
-	if t := u.resetsAt(); !t.IsZero() {
-		s += " resets " + t.Local().Format("Mon 15:04")
+	s := fmt.Sprintf("%s %.0f%%", label, *w.Utilization)
+	if t, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil {
+		s += " (" + when(t, now) + ")"
 	}
 	return s
+}
+
+// when shows a time of day for today, and the weekday too otherwise.
+func when(t, now time.Time) string {
+	t, now = t.Local(), now.Local()
+	if t.YearDay() == now.YearDay() && t.Year() == now.Year() {
+		return t.Format("15:04")
+	}
+	return t.Format("Mon 15:04")
+}
+
+func describe(u *usage, now time.Time) string {
+	if u == nil {
+		return fmt.Sprintf("%-42s", "usage unknown")
+	}
+	return fmt.Sprintf("%-20s  %-20s", win("5h", u.FiveHour, now), win("7d", u.SevenDay, now))
 }
 
 func earliestReset(us map[string]*usage) string {
@@ -176,12 +189,20 @@ func cmdWatch(args []string) error {
 	}
 	log.Printf("checking usage every %s; switching at %.0f%%. Ctrl-C to stop.", *every, *limit)
 	wait, warned := *every, false
+	expiryWarned := map[string]bool{}
 	for {
 		st, err := loadStore()
 		if err != nil {
 			return err
 		}
 		active := activeEmail()
+		for _, k := range st.keys() {
+			exp := tokenOf(st[k].OAuth).RefreshExpiresAt
+			if exp > 0 && time.Until(time.UnixMilli(exp)) < 7*24*time.Hour && !expiryWarned[k] {
+				notify(k + ": " + loginExpiry(exp, time.Now()))
+				expiryWarned[k] = true
+			}
+		}
 		us, limited := pollAll(st, active)
 		if limited {
 			wait = min(wait*2, 30*time.Minute)
@@ -190,7 +211,7 @@ func cmdWatch(args []string) error {
 			wait = *every
 		}
 		if u := us[active]; u != nil {
-			log.Printf("%s: %s", active, describe(u))
+			log.Printf("%s: %s", active, describe(u, time.Now()))
 			if u.score() < *limit {
 				warned = false
 			} else if best, ok := pickBest(st.keys(), scores(us), active, *limit); ok {

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -151,8 +152,34 @@ type oauthTok struct {
 	AccessToken  string `json:"accessToken"`
 	RefreshToken string `json:"refreshToken"`
 	ExpiresAt    int64  `json:"expiresAt"`
-	AccountUUID  string `json:"accountUuid"`
-	Plan         string `json:"subscriptionType"`
+	// When the refresh token dies; renewals never push it later, only a new login does.
+	RefreshExpiresAt int64  `json:"refreshTokenExpiresAt"`
+	AccountUUID      string `json:"accountUuid"`
+	Plan             string `json:"subscriptionType"`
+}
+
+// loginExpiry describes when an account's login runs out ("" when unknown).
+func loginExpiry(ms int64, now time.Time) string {
+	if ms <= 0 {
+		return ""
+	}
+	t := time.UnixMilli(ms)
+	left := t.Sub(now)
+	switch {
+	case left <= 0:
+		return "login EXPIRED: run cc-swapper login"
+	case left < 7*24*time.Hour:
+		return "login expires in " + humanDur(left) + ": run cc-swapper login"
+	default:
+		return "login ok until " + t.Local().Format("Jan 2")
+	}
+}
+
+func humanDur(d time.Duration) string {
+	if d >= 24*time.Hour {
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+	return fmt.Sprintf("%dh", int(d.Hours()))
 }
 
 func tokenOf(raw json.RawMessage) (t oauthTok) {
@@ -235,26 +262,34 @@ func switchTo(arg string) (target string, changed bool, err error) {
 		if target == cur {
 			return nil
 		}
-		live["claudeAiOauth"] = st[target].OAuth
-		b, err := json.Marshal(live)
-		if err != nil {
-			return err
-		}
-		if err := kcWrite(liveSvc, keychainUser(), b); err != nil {
-			return err
-		}
-		if err := setOAuthAccount(claudeJSONPath(), st[target].Account); err != nil {
-			if origLive != nil {
-				if rerr := kcWrite(liveSvc, keychainUser(), origLive); rerr != nil {
-					return fmt.Errorf("%v; restoring the previous login also failed: %v", err, rerr)
-				}
-			}
+		if err := setLive(live, origLive, st[target]); err != nil {
 			return err
 		}
 		changed = true
 		return nil
 	})
 	return target, changed, err
+}
+
+// setLive makes e Claude Code's login, keeping the item's other keys. Call under withLocks.
+func setLive(live map[string]json.RawMessage, origLive []byte, e entry) error {
+	live["claudeAiOauth"] = e.OAuth
+	b, err := json.Marshal(live)
+	if err != nil {
+		return err
+	}
+	if err := kcWrite(liveSvc, keychainUser(), b); err != nil {
+		return err
+	}
+	if err := setOAuthAccount(claudeJSONPath(), e.Account); err != nil {
+		if origLive != nil {
+			if rerr := kcWrite(liveSvc, keychainUser(), origLive); rerr != nil {
+				return fmt.Errorf("%v; restoring the previous login also failed: %v", err, rerr)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // --- commands ---
@@ -327,14 +362,28 @@ func cmdLogin() error {
 	if email == "" || len(creds["claudeAiOauth"]) == 0 {
 		return errors.New("the throwaway profile has no complete login")
 	}
-	return withStoreLock(func() error {
+	return withLocks(func() error {
 		st, err := loadStore()
 		if err != nil {
 			return err
 		}
-		st[email] = entry{creds["claudeAiOauth"], acct}
+		e := entry{creds["claudeAiOauth"], acct}
+		st[email] = e
 		if err := saveStore(st); err != nil {
 			return err
+		}
+		if email == activeEmail() {
+			// Re-login of the account in use: replace the live token too, or the next
+			// swap would save the old live token over this fresh one.
+			live, origLive, err := readLive()
+			if err != nil {
+				return err
+			}
+			if err := setLive(live, origLive, e); err != nil {
+				return err
+			}
+			fmt.Printf("renewed %s, the active account. Restart open claude sessions to use the new login.\n", email)
+			return nil
 		}
 		fmt.Printf("saved %s (%d saved). Switch with `cc-swapper use %s`.\n", email, len(st), email)
 		return nil
@@ -364,16 +413,22 @@ func cmdList(args []string) error {
 	if len(st) == 0 {
 		fmt.Println("no saved accounts yet; run `cc-swapper add`")
 	}
+	live, _, _ := readLive()
+	now := time.Now()
 	for i, k := range st.keys() {
 		mark := " "
+		tok := tokenOf(st[k].OAuth)
 		if k == active {
 			mark = "*"
+			if lt := tokenOf(live["claudeAiOauth"]); lt.RefreshExpiresAt > 0 {
+				tok.RefreshExpiresAt = lt.RefreshExpiresAt // the live copy is newest
+			}
 		}
-		fmt.Printf("%s %d  %-34s %-5s", mark, i+1, k, tokenOf(st[k].OAuth).Plan)
+		fmt.Printf("%s %d  %-34s %-5s", mark, i+1, k, tok.Plan)
 		if *withUsage {
-			fmt.Print("  ", describe(us[k]))
+			fmt.Print("  ", describe(us[k], now))
 		}
-		fmt.Println()
+		fmt.Println("  " + loginExpiry(tok.RefreshExpiresAt, now))
 	}
 	if _, ok := st[active]; active != "" && !ok {
 		fmt.Printf("\nactive account %s isn't saved yet; run `cc-swapper add`\n", active)

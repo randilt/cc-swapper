@@ -35,7 +35,7 @@ cc-swapper use 2    # 4. switch whenever you hit a limit
 ```sh
 cc-swapper add          # save the account Claude Code is logged in to now
 cc-swapper login        # log in to another account and save it (repeat for each one)
-cc-swapper list -u      # saved accounts, * = active, with 5-hour and 7-day usage
+cc-swapper list -u      # saved accounts, * = active, with 5-hour and 7-day usage, reset times and login expiry
 cc-swapper use 2        # switch by number or by email
 cc-swapper next         # switch to the account with the most usage left
 cc-swapper rm 3         # forget an account
@@ -45,6 +45,8 @@ cc-swapper watch        # auto-switch at 90% (-t 80 for 80%, -i 10m to check les
 `login` opens Claude Code in a throwaway profile, so the account you're on now is never logged out. Inside it, run `/login`, sign in to the account you want to add, then type `/exit`.
 
 After a switch, open `claude` sessions pick up the new account within about 30 seconds. Restart them to be sure. From Claude Code 2.1.333, an open session may ask you to confirm the account change.
+
+**Logins expire.** Each account's login (its refresh token) has a fixed deadline, about a month after you sign in. Renewing the token doesn't move that deadline; only a new sign-in does. `list` shows each deadline, and warns when one is under 7 days away; `watch` sends a notification too. To renew, run `cc-swapper login` and sign in to that same account again. This works for the active account too.
 
 `watch` runs in the foreground. Leave it in a terminal tab, or run `nohup cc-swapper watch >~/cc-swapper.log 2>&1 &`.
 

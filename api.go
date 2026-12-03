@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -75,6 +77,17 @@ type tokenResp struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int64  `json:"expires_in"`
+	// Kept raw so an unexpected type can't fail the parse after the old token is already spent.
+	RefreshExpiresIn json.RawMessage `json:"refresh_token_expires_in"`
+}
+
+// refreshLifetime is how long the server says the new refresh token lasts (0 if unknown).
+func (tr *tokenResp) refreshLifetime() time.Duration {
+	n, err := strconv.ParseFloat(strings.Trim(string(tr.RefreshExpiresIn), `"`), 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
 }
 
 // refresh spends a refresh token: the old one stops working, so save the result first.
@@ -111,6 +124,11 @@ func applyRefresh(oauth json.RawMessage, tr *tokenResp, now time.Time) (json.Raw
 	}
 	if tr.ExpiresIn > 0 {
 		m["expiresAt"], _ = json.Marshal(now.Add(time.Duration(tr.ExpiresIn) * time.Second).UnixMilli())
+	}
+	// Same rule as Claude Code: a renewal can bring the login deadline earlier, never later.
+	var old int64
+	if d := tr.refreshLifetime(); d > 0 && json.Unmarshal(m["refreshTokenExpiresAt"], &old) == nil && old > 0 {
+		m["refreshTokenExpiresAt"], _ = json.Marshal(min(old, now.Add(d).UnixMilli()))
 	}
 	return json.Marshal(m)
 }

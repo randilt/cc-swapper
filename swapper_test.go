@@ -186,3 +186,52 @@ func TestKeychainRoundTrip(t *testing.T) {
 		t.Fatalf("after delete: %v", err)
 	}
 }
+
+func TestLoginExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.Local)
+	ms := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+	cases := map[int64]string{
+		0:                       "",
+		ms(-time.Hour):          "login EXPIRED: run cc-swapper login",
+		ms(3 * 24 * time.Hour):  "login expires in 3d: run cc-swapper login",
+		ms(5 * time.Hour):       "login expires in 5h: run cc-swapper login",
+		ms(28 * 24 * time.Hour): "login ok until Dec 31",
+	}
+	for in, want := range cases {
+		if got := loginExpiry(in, now); got != want {
+			t.Errorf("%d: got %q want %q", in, got, want)
+		}
+	}
+}
+
+func TestApplyRefreshKeepsEarlierLoginDeadline(t *testing.T) {
+	now := time.UnixMilli(1_000_000_000)
+	in := json.RawMessage(`{"accessToken":"a","refreshToken":"r","refreshTokenExpiresAt":1000500000}`)
+	for lifetime, want := range map[string]int64{
+		`86400`:   1_000_500_000, // server offers later: keep the old deadline
+		`"100"`:   1_000_100_000, // server says earlier (and as a string): take it
+		`null`:    1_000_500_000, // unknown: unchanged
+		`"weird"`: 1_000_500_000,
+	} {
+		out, err := applyRefresh(in, &tokenResp{AccessToken: "b", RefreshExpiresIn: json.RawMessage(lifetime)}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := tokenOf(out).RefreshExpiresAt; got != want {
+			t.Errorf("lifetime %s: got %d want %d", lifetime, got, want)
+		}
+	}
+}
+
+func TestDescribeShowsBothResets(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.Local) // a Thursday
+	var u usage
+	json.Unmarshal([]byte(`{"five_hour":{"utilization":44,"resets_at":"`+now.Add(6*time.Hour).Format(time.RFC3339)+
+		`"},"seven_day":{"utilization":12,"resets_at":"`+now.Add(72*time.Hour).Format(time.RFC3339)+`"}}`), &u)
+	got := describe(&u, now)
+	for _, want := range []string{"5h 44% (18:00)", "7d 12% (Sun 12:00)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q missing %q", got, want)
+		}
+	}
+}
